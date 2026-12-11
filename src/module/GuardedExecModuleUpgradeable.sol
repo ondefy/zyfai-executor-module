@@ -61,6 +61,17 @@ contract GuardedExecModuleUpgradeable is
     bytes4 private constant SET_OPERATOR_SELECTOR = 0x558a7297;
 
     /**
+     * @notice Selector of Aave v3 debt token `approveDelegation(address,uint256)` (credit
+     *         delegation)
+     * @dev Lets the delegatee borrow up to `amount` of the reserve on behalf of the smart account:
+     *      the debt lands on the smart account and the borrowed funds go to the delegatee.
+     *      Same calldata layout and grantee rule as SET_AUTHORIZATION_SELECTOR, with the amount
+     *      in place of the bool: the delegatee must be ADAPTER, whose `borrowAaveForSelf` pays
+     *      the smart account and caps its LTV. A zero amount clears the delegation.
+     */
+    bytes4 private constant APPROVE_DELEGATION_SELECTOR = 0xc04a8a10;
+
+    /**
      * @notice Selector of Aave v4 Spoke `borrow(uint256,uint256,address)`
      * @dev Of the Spoke position calls (supply, withdraw, borrow, repay, setUsingAsCollateral),
      *      this one, SPOKE_WITHDRAW_SELECTOR and SPOKE_SET_COLLATERAL_SELECTOR are the only ones
@@ -160,7 +171,8 @@ contract GuardedExecModuleUpgradeable is
     //////////////////////////////////////////////////////////////*/
 
     /**
-     * @notice The only address a session key may grant via setAuthorization / setOperator
+     * @notice The only address a session key may grant via setAuthorization / setOperator /
+     *         approveDelegation
      * @dev Lives in the implementation bytecode, not proxy storage: changing it requires
      *      deploying a new implementation and upgrading the proxy.
      */
@@ -273,8 +285,10 @@ contract GuardedExecModuleUpgradeable is
     /// @param spender The unauthorized spender address
     error UnauthorizedERC20Approve(address token, address spender);
 
-    /// @notice Thrown when setAuthorization or setOperator grants an unauthorized address
-    /// @param target The protocol contract address (e.g. Morpho Blue singleton, SuperVault)
+    /// @notice Thrown when setAuthorization, setOperator or approveDelegation grants an
+    ///         unauthorized address
+    /// @param target The protocol contract address (e.g. Morpho Blue singleton, SuperVault,
+    ///        Aave v3 debt token)
     /// @param authorized The unauthorized grantee address
     error UnauthorizedAuthorizationGrant(address target, address authorized);
 
@@ -389,7 +403,7 @@ contract GuardedExecModuleUpgradeable is
      * @return Version string
      */
     function version() external pure returns (string memory) {
-        return "2.1.0";
+        return "2.2.0";
     }
 
     /**
@@ -534,6 +548,7 @@ contract GuardedExecModuleUpgradeable is
                 _validateERC20Approve(target, callData, callDataLength, reg);
             } else if (
                 selector == SET_AUTHORIZATION_SELECTOR || selector == SET_OPERATOR_SELECTOR
+                    || selector == APPROVE_DELEGATION_SELECTOR
             ) {
                 _validateAuthorizationGrant(target, callData, callDataLength);
             } else if (
@@ -694,14 +709,16 @@ contract GuardedExecModuleUpgradeable is
     }
 
     /**
-     * @notice Validate a protocol authorization grant (`setAuthorization(address,bool)` or
-     *         `setOperator(address,bool)`)
+     * @notice Validate a protocol authorization grant (`setAuthorization(address,bool)`,
+     *         `setOperator(address,bool)` or `approveDelegation(address,uint256)`)
      * @dev A grant like Morpho Blue `setAuthorization` gives the grantee global withdraw and
-     *      borrow rights over the smart account's positions, bypassing every receiver binding
+     *      borrow rights over the smart account's positions, and an Aave v3 credit delegation
+     *      lets the grantee borrow against its collateral, bypassing every receiver binding
      *      downstream. The grantee must therefore be ADAPTER, which pins the receiver to the
-     *      smart account. Revokes (bool = false) are not restricted.
-     * @param target The protocol contract address (e.g. Morpho Blue singleton, SuperVault)
-     * @param callData The encoded (address grantee, bool approved) call data
+     *      smart account. Revokes (bool = false, or a zero delegation amount) are not restricted.
+     * @param target The protocol contract address (e.g. Morpho Blue singleton, SuperVault, Aave
+     *        v3 debt token)
+     * @param callData The encoded (address grantee, bool approved | uint256 amount) call data
      * @param callDataLength The length of callData (cached to avoid repeated calldata loads)
      */
     function _validateAuthorizationGrant(
@@ -712,11 +729,11 @@ contract GuardedExecModuleUpgradeable is
         internal
         view
     {
-        // Grant calls must be exactly 68 bytes: 4 (selector) + 32 (grantee) + 32 (bool)
+        // Grant calls must be exactly 68 bytes: 4 (selector) + 32 (grantee) + 32 (bool or amount)
         if (callDataLength != MIN_TRANSFER_LENGTH) revert InvalidCalldata();
 
         // A revoke only removes rights, so it is allowed for any grantee (including one granted
-        // under an earlier rule). Only an exact-zero bool word counts as a revoke.
+        // under an earlier rule). Only an exact-zero second word counts as a revoke.
         if (bytes32(callData[36:68]) == bytes32(0)) return;
 
         // Extract grantee address from calldata (bytes 16-35, ignoring 12-byte padding)
