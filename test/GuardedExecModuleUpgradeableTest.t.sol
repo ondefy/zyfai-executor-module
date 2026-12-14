@@ -17,6 +17,7 @@ import { MockComet } from "test/mocks/MockComet.sol";
 import { MockIporWithdrawManager, MockPlasmaVaultShares } from
     "test/mocks/MockIporWithdrawManager.sol";
 import { MockMorphoBlue } from "test/mocks/MockMorphoBlue.sol";
+import { MockAaveDebtToken } from "test/mocks/MockAaveDebtToken.sol";
 import { MockOperatorVault } from "test/mocks/MockOperatorVault.sol";
 import { MockSafeWallet } from "test/mocks/MockSafeWallet.sol";
 import { TestTargetRegistryWithMockSafe } from "test/mocks/TestTargetRegistryWithMockSafe.sol";
@@ -335,7 +336,7 @@ contract GuardedExecModuleUpgradeableTest is RhinestoneModuleKit, Test {
         
         // Check version
         string memory version = guardedModule.version();
-        assertEq(version, "2.1.0", "Version should be 2.1.0");
+        assertEq(version, "2.2.0", "Version should be 2.2.0");
         
         // Check name
         string memory name = guardedModule.name();
@@ -1674,6 +1675,159 @@ contract GuardedExecModuleUpgradeableTest is RhinestoneModuleKit, Test {
         guardedModule.executeGuardedBatch(
             _singleExecution(
                 address(vault), abi.encodeWithSelector(SET_OPERATOR_SELECTOR, address(uniswapPool))
+            )
+        );
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                APPROVEDELEGATION GRANT VALIDATION TESTS
+    //////////////////////////////////////////////////////////////*/
+
+    bytes4 internal constant APPROVE_DELEGATION_SELECTOR =
+        MockAaveDebtToken.approveDelegation.selector;
+    uint256 internal constant DELEGATION = 1000e6;
+
+    /**
+     * @notice Deploy a mock Aave v3 debt token and whitelist (debtToken, approveDelegation)
+     */
+    function _deployAndWhitelistDebtToken() internal returns (MockAaveDebtToken debtToken) {
+        debtToken = new MockAaveDebtToken();
+        vm.label(address(debtToken), "MockAaveDebtToken");
+
+        vm.startPrank(registryOwner);
+        address[] memory whitelistTargets = new address[](1);
+        whitelistTargets[0] = address(debtToken);
+        bytes4[] memory whitelistSelectors = new bytes4[](1);
+        whitelistSelectors[0] = APPROVE_DELEGATION_SELECTOR;
+        registry.addToWhitelist(whitelistTargets, whitelistSelectors);
+        vm.stopPrank();
+    }
+
+    /**
+     * @notice Test: the guarded selector is Aave v3 `approveDelegation(address,uint256)`
+     */
+    function test_ApproveDelegationSelectorIsAaveV3() public pure {
+        assertEq(APPROVE_DELEGATION_SELECTOR, bytes4(0xc04a8a10), "approveDelegation selector");
+    }
+
+    /**
+     * @notice Test: delegating credit to the Adapter succeeds
+     */
+    function test_ApproveDelegationToAdapterSucceeds() public {
+        MockAaveDebtToken debtToken = _deployAndWhitelistDebtToken();
+
+        vm.prank(smartAccount);
+        guardedModule.executeGuardedBatch(
+            _singleExecution(
+                address(debtToken),
+                abi.encodeWithSelector(APPROVE_DELEGATION_SELECTOR, ADAPTER, DELEGATION)
+            )
+        );
+        assertEq(debtToken.borrowAllowance(smartAccount, ADAPTER), DELEGATION, "Adapter delegated");
+    }
+
+    /**
+     * @notice Test: delegating credit to a whitelisted target other than the Adapter reverts
+     */
+    function test_ApproveDelegationToWhitelistedTokenReverts() public {
+        MockAaveDebtToken debtToken = _deployAndWhitelistDebtToken();
+        address grantee = address(usdcToken);
+        assertTrue(registry.whitelistedTargets(grantee), "grantee is a whitelisted target");
+
+        vm.prank(smartAccount);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                GuardedExecModuleUpgradeable.UnauthorizedAuthorizationGrant.selector,
+                address(debtToken),
+                grantee
+            )
+        );
+        guardedModule.executeGuardedBatch(
+            _singleExecution(
+                address(debtToken),
+                abi.encodeWithSelector(APPROVE_DELEGATION_SELECTOR, grantee, DELEGATION)
+            )
+        );
+    }
+
+    /**
+     * @notice Test: delegating credit to an arbitrary address reverts
+     */
+    function test_ApproveDelegationToArbitraryAddressReverts() public {
+        MockAaveDebtToken debtToken = _deployAndWhitelistDebtToken();
+        address attacker = makeAddr("attacker");
+
+        vm.prank(smartAccount);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                GuardedExecModuleUpgradeable.UnauthorizedAuthorizationGrant.selector,
+                address(debtToken),
+                attacker
+            )
+        );
+        guardedModule.executeGuardedBatch(
+            _singleExecution(
+                address(debtToken),
+                abi.encodeWithSelector(APPROVE_DELEGATION_SELECTOR, attacker, DELEGATION)
+            )
+        );
+        assertEq(debtToken.borrowAllowance(smartAccount, attacker), 0, "attacker never delegated");
+    }
+
+    /**
+     * @notice Test: a stale delegation to a non-Adapter address can still be cleared (amount 0)
+     */
+    function test_ApproveDelegationRevokeArbitraryAddressSucceeds() public {
+        MockAaveDebtToken debtToken = _deployAndWhitelistDebtToken();
+        address stale = makeAddr("stale");
+
+        vm.prank(smartAccount);
+        debtToken.approveDelegation(stale, DELEGATION);
+
+        vm.prank(smartAccount);
+        guardedModule.executeGuardedBatch(
+            _singleExecution(
+                address(debtToken), abi.encodeWithSelector(APPROVE_DELEGATION_SELECTOR, stale, 0)
+            )
+        );
+        assertEq(debtToken.borrowAllowance(smartAccount, stale), 0, "stale delegation cleared");
+    }
+
+    /**
+     * @notice Test: malformed approveDelegation calldata (wrong length) reverts
+     */
+    function test_ApproveDelegationInvalidCalldataLengthReverts() public {
+        MockAaveDebtToken debtToken = _deployAndWhitelistDebtToken();
+
+        vm.prank(smartAccount);
+        vm.expectRevert(GuardedExecModuleUpgradeable.InvalidCalldata.selector);
+        guardedModule.executeGuardedBatch(
+            _singleExecution(
+                address(debtToken), abi.encodeWithSelector(APPROVE_DELEGATION_SELECTOR, ADAPTER)
+            )
+        );
+    }
+
+    /**
+     * @notice Fuzz: no delegatee other than the Adapter can ever receive a non-zero delegation
+     */
+    function testFuzz_ApproveDelegationOnlyAdapter(address grantee, uint256 amount) public {
+        MockAaveDebtToken debtToken = _deployAndWhitelistDebtToken();
+        vm.assume(grantee != ADAPTER);
+        vm.assume(amount != 0);
+
+        vm.prank(smartAccount);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                GuardedExecModuleUpgradeable.UnauthorizedAuthorizationGrant.selector,
+                address(debtToken),
+                grantee
+            )
+        );
+        guardedModule.executeGuardedBatch(
+            _singleExecution(
+                address(debtToken),
+                abi.encodeWithSelector(APPROVE_DELEGATION_SELECTOR, grantee, amount)
             )
         );
     }
